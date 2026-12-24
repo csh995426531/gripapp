@@ -11,10 +11,43 @@ from grip.monitor import ssh_responds
 from grip.monitor import ssh_responds as tcp_open
 from grip.resources import ResourceStore
 from grip.tunnel.path import PathDecision, resolve_ssh_endpoint
-from grip.tunnel.relay import open_local_relay_to_rendezvous
+from grip.tunnel.relay import LocalRelay, open_local_relay_to_rendezvous
 from grip.tunnel.store import TunnelStore
 
 _confirm_lock = threading.Lock()
+# One live local relay listener per resource. Metrics and commands call
+# ensure_tunnel_ready repeatedly; each call used to leave the previous
+# accept thread running.
+_held_relays: dict[str, LocalRelay] = {}
+_held_lock = threading.Lock()
+
+
+def held_relay_count() -> int:
+    with _held_lock:
+        return len(_held_relays)
+
+
+def release_local_relay(name: str) -> None:
+    with _held_lock:
+        local = _held_relays.pop(name, None)
+    if local is not None:
+        local.close()
+
+
+def release_local_relays() -> None:
+    with _held_lock:
+        items = list(_held_relays.values())
+        _held_relays.clear()
+    for local in items:
+        local.close()
+
+
+def _hold_local_relay(name: str, local: LocalRelay) -> None:
+    with _held_lock:
+        prev = _held_relays.get(name)
+        _held_relays[name] = local
+    if prev is not None and prev is not local:
+        prev.close()
 
 
 def tunnel_status(store: TunnelStore | None = None) -> dict[str, Any]:
@@ -82,6 +115,7 @@ def disable_resource_tunnel(resources: ResourceStore, name: str) -> dict[str, An
     resources.patch_meta(
         name, {"tunnel": {"enabled": False, "path": "lan", "model": "node"}}
     )
+    release_local_relay(name)
     return {"ok": True, "name": name}
 
 
@@ -146,11 +180,13 @@ def ensure_tunnel_ready(
     if decision.path == "lan" or (
         decision.path == "tunnel" and decision.host and decision.port > 0
     ):
+        release_local_relay(name)
         if resources:
             write_tunnel_fields(resources, name, {"path": decision.path})
         return decision
 
     if decision.path == "down":
+        release_local_relay(name)
         if resources:
             write_tunnel_fields(
                 resources,
@@ -167,6 +203,7 @@ def ensure_tunnel_ready(
             name, resource_meta, store=store, resources=resources
         )
         if direct is not None:
+            release_local_relay(name)
             return direct
     except Exception:
         pass
@@ -177,6 +214,7 @@ def ensure_tunnel_ready(
         tun.get("rendezvous_url") or store.settings().get("rendezvous_url") or ""
     ).strip()
     if not url:
+        release_local_relay(name)
         return PathDecision(
             path="down",
             host=str(resource_meta.get("lan_host") or resource_meta.get("host") or ""),
@@ -195,6 +233,8 @@ def ensure_tunnel_ready(
         gateway_id=node_id,
         token=token,
     )
+    # Relay sessions pair once. Keep a fresh session, but only one listener.
+    _hold_local_relay(name, local)
 
     try:
         from grip.tunnel.clientutil import rendezvous_client
@@ -331,7 +371,7 @@ def confirm_off_lan(
     except Exception:
         ok = False
     finally:
-        local.stop.set()
+        local.close()
     if persist and resources is not None:
         _write_relay_proven(resources, name, ok)
     return ok

@@ -338,6 +338,7 @@ def run_native_menubar(*, host: str = "127.0.0.1", port: int | None = None) -> N
         contextMenu = None
         _svc = None
         _url = None
+        _channel_busy = False
         _eventMonitor = None
         _panel_loaded = False
         _pinned = True  # stay open while switching apps to paste configs
@@ -844,6 +845,11 @@ def run_native_menubar(*, host: str = "127.0.0.1", port: int | None = None) -> N
         def tickChannels_(self, _timer) -> None:  # noqa: N802
             if self._svc is None:
                 return
+            # Relay heartbeat can take ~20s; skip overlap so timer ticks do not
+            # stack worker threads while a previous beat is still running.
+            if getattr(self, "_channel_busy", False):
+                return
+            self._channel_busy = True
 
             def work() -> None:
                 try:
@@ -853,6 +859,8 @@ def run_native_menubar(*, host: str = "127.0.0.1", port: int | None = None) -> N
                     self._svc.refresh_status()
                 except Exception:
                     pass
+                finally:
+                    self._channel_busy = False
 
             threading.Thread(target=work, daemon=True).start()
 

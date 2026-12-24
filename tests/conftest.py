@@ -45,6 +45,15 @@ def _reset_lan_cooldown() -> None:
 
 
 @pytest.fixture(autouse=True)
+def _reset_held_relays() -> None:
+    from grip.tunnel.ops import release_local_relays
+
+    release_local_relays()
+    yield
+    release_local_relays()
+
+
+@pytest.fixture(autouse=True)
 def _remote_agent_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     """Most unit tests mock plain run_ssh; enable agent explicitly in agent tests."""
     monkeypatch.setenv("GRIP_REMOTE_AGENT", "0")

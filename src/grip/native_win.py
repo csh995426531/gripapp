@@ -88,6 +88,7 @@ def run_native_menubar(*, host: str = "127.0.0.1", port: int | None = None) -> N
     state: dict[str, Any] = {
         "pinned": True,
         "metrics_busy": False,
+        "channel_busy": False,
         "icon": None,
         "stopping": False,
     }
@@ -125,6 +126,9 @@ def run_native_menubar(*, host: str = "127.0.0.1", port: int | None = None) -> N
     def _channel_tick_bg() -> None:
         if state["stopping"]:
             return
+        if state.get("channel_busy"):
+            return
+        state["channel_busy"] = True
 
         def work() -> None:
             try:
@@ -134,6 +138,8 @@ def run_native_menubar(*, host: str = "127.0.0.1", port: int | None = None) -> N
                 svc.refresh_status()
             except Exception:
                 pass
+            finally:
+                state["channel_busy"] = False
 
         threading.Thread(target=work, daemon=True).start()
 

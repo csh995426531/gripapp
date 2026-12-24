@@ -89,7 +89,7 @@ def test_tcp_relay_pipes_bytes(grip_env) -> None:
     finally:
         stop.set()
         if local is not None:
-            local.stop.set()
+            local.close()
         httpd.shutdown()
         httpd.server_close()
         lan.close()

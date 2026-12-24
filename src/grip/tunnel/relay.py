@@ -24,6 +24,19 @@ class LocalRelay:
     listen_port: int
     thread: threading.Thread
     stop: threading.Event
+    server: socket.socket | None = None
+
+    def close(self) -> None:
+        """Stop the accept loop and drop the listening socket."""
+        self.stop.set()
+        sock = self.server
+        self.server = None
+        if sock is None:
+            return
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 def _relay_host_port(rendezvous_url: str) -> tuple[str, int]:
@@ -122,15 +135,21 @@ def open_local_relay_to_rendezvous(
         except OSError:
             pass
 
-    th = threading.Thread(target=_serve, daemon=True)
-    th.start()
-    return LocalRelay(
+    th = threading.Thread(
+        target=_serve,
+        daemon=True,
+        name=f"grip-relay-{resource or 'anon'}",
+    )
+    relay = LocalRelay(
         session_id=sid,
         listen_host=bind_host,
         listen_port=listen_port,
         thread=th,
         stop=stop,
+        server=srv,
     )
+    th.start()
+    return relay
 
 
 def gateway_dial_relay(

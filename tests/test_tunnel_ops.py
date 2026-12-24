@@ -14,11 +14,13 @@ from grip.tunnel.node import new_node_config, run_node, write_node_config
 from grip.tunnel.ops import (
     confirm_off_lan,
     ensure_tunnel_ready,
+    held_relay_count,
     relay_session_id,
     set_rendezvous_url,
     tunnel_status,
 )
 from grip.tunnel.path import reset_lan_cooldown_for_tests
+from grip.tunnel.relay import open_local_relay_to_rendezvous
 from grip.tunnel.rendezvous import reset_state_for_tests, start_rendezvous
 from grip.tunnel.store import TunnelStore
 
@@ -53,6 +55,120 @@ def test_ensure_tunnel_ready_opens_local_relay(grip_env, monkeypatch) -> None:
         assert d.path == "relay"
         assert d.port > 0
         assert d.host == "127.0.0.1"
+        assert held_relay_count() == 1
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_ensure_tunnel_ready_replaces_previous_relay(grip_env, monkeypatch) -> None:
+    """Each relay session is one-shot, but only one accept thread may stay up."""
+    reset_state_for_tests()
+    reset_lan_cooldown_for_tests()
+    monkeypatch.setattr("grip.tunnel.ops.tcp_open", lambda *a, **k: False)
+    httpd, url = start_rendezvous(host="127.0.0.1", port=0, background=True)
+    store = TunnelStore(root=grip_env / "tunnel")
+    set_rendezvous_url(url, store)
+    meta = {
+        "lan_host": "192.168.5.15",
+        "port": 22,
+        "tunnel": {
+            "enabled": True,
+            "node_id": "node-abc",
+            "rendezvous_url": url,
+            "model": "node",
+        },
+    }
+    opened: list = []
+
+    def _track_open(*args, **kwargs):
+        relay = open_local_relay_to_rendezvous(*args, **kwargs)
+        opened.append(relay)
+        return relay
+
+    monkeypatch.setattr("grip.tunnel.ops.open_local_relay_to_rendezvous", _track_open)
+    try:
+        first = ensure_tunnel_ready("mini", meta, store=store)
+        assert first.path == "relay"
+        for _ in range(8):
+            latest = ensure_tunnel_ready("mini", meta, store=store)
+            assert latest.path == "relay"
+            assert held_relay_count() == 1
+        assert len(opened) == 9
+        deadline = time.time() + 1.5
+        while time.time() < deadline and any(r.thread.is_alive() for r in opened[:-1]):
+            time.sleep(0.05)
+        assert all(r.stop.is_set() for r in opened[:-1])
+        assert all(not r.thread.is_alive() for r in opened[:-1])
+        assert opened[-1].thread.is_alive()
+        assert not opened[-1].stop.is_set()
+        assert (latest.host, latest.port) == (
+            opened[-1].listen_host,
+            opened[-1].listen_port,
+        )
+        with socket.create_connection((latest.host, latest.port), timeout=1):
+            pass
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_local_relay_close_stops_accept_thread(grip_env) -> None:
+    reset_state_for_tests()
+    httpd, url = start_rendezvous(host="127.0.0.1", port=0, background=True)
+    local = open_local_relay_to_rendezvous(
+        url, session_id="sess-close", role="client", resource="mini", gateway_id="gw"
+    )
+    try:
+        assert local.thread.is_alive()
+        with socket.create_connection((local.listen_host, local.listen_port), timeout=1):
+            pass
+        local.close()
+        local.thread.join(timeout=1.5)
+        assert not local.thread.is_alive()
+        assert local.stop.is_set()
+        try:
+            socket.create_connection((local.listen_host, local.listen_port), timeout=0.4)
+            raise AssertionError("closed relay still accepted connections")
+        except OSError:
+            pass
+    finally:
+        local.close()
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_ensure_tunnel_ready_releases_relay_when_lan_returns(
+    grip_env, monkeypatch
+) -> None:
+    reset_state_for_tests()
+    reset_lan_cooldown_for_tests()
+    lan_up = {"ok": False}
+    monkeypatch.setattr(
+        "grip.tunnel.ops.tcp_open", lambda *a, **k: bool(lan_up["ok"])
+    )
+    httpd, url = start_rendezvous(host="127.0.0.1", port=0, background=True)
+    store = TunnelStore(root=grip_env / "tunnel")
+    set_rendezvous_url(url, store)
+    meta = {
+        "lan_host": "192.168.5.15",
+        "port": 22,
+        "tunnel": {
+            "enabled": True,
+            "node_id": "node-abc",
+            "rendezvous_url": url,
+            "model": "node",
+        },
+    }
+    try:
+        relay = ensure_tunnel_ready("mini", meta, store=store)
+        assert relay.path == "relay"
+        assert held_relay_count() == 1
+        lan_up["ok"] = True
+        reset_lan_cooldown_for_tests()
+        lan = ensure_tunnel_ready("mini", meta, store=store)
+        assert lan.path == "lan"
+        assert held_relay_count() == 0
     finally:
         httpd.shutdown()
         httpd.server_close()
